@@ -1,8 +1,8 @@
 // netlify/functions/get-shipping-rate.js
 //
 // Netlify Function that takes a cart + destination address and returns
-// live shipping rate options from EasyPost: standard (USPS Ground
-// Advantage, real-time cost) and express (USPS Priority Mail, flat $15).
+// shipping options: standard (flat price, free on bigger orders) and
+// Priority Mail (real-time USPS cost from EasyPost plus a markup).
 //
 // Deploy path: this file goes in your repo's `netlify/functions/` folder.
 // Netlify auto-detects and deploys anything in that folder as an endpoint,
@@ -15,13 +15,38 @@
 
 const EASYPOST_API_KEY = process.env.EASYPOST_API_KEY;
 
-// Your EasyPost Sender and Return Address IDs (from Shipping Settings >
-// Sender Addresses in the EasyPost dashboard).
-const FROM_ADDRESS_ID = "adr_02ab5df8ac0211f194390022480b361d";
-const RETURN_ADDRESS_ID = "adr_02ab5df8ac0211f194390022480b361d";
+const { cleanItems, makeQuote } = require("../lib/quote");
+const { calcSubtotal } = require("../lib/catalog");
+
+// ---- Standard shipping price ----
+// If you change these, also change the matching numbers at the top of
+// js/main.js on your website (those only control what the cart page says).
+const STANDARD_PRICE = 4.95; // dollars
+const FREE_SHIPPING_MIN = 50; // orders of this many dollars or more ship free
+
+// Where you ship from, and where undeliverable packages go back to. These are
+// Netlify environment variables so your addresses aren't in this public repo.
+// Reads SHIP_FROM_STREET1, SHIP_FROM_CITY, etc. (or RETURN_STREET1, ...).
+function addressFromEnv(prefix) {
+  const env = process.env;
+  const needed = ["STREET1", "CITY", "STATE", "ZIP"].map((part) => `${prefix}_${part}`);
+  const missing = needed.filter((key) => !env[key]);
+  if (missing.length) {
+    throw new Error(`Missing Netlify environment variables: ${missing.join(", ")}`);
+  }
+  return {
+    name: env[`${prefix}_NAME`] || "Jesus Laughing",
+    street1: env[`${prefix}_STREET1`],
+    street2: env[`${prefix}_STREET2`] || "",
+    city: env[`${prefix}_CITY`],
+    state: env[`${prefix}_STATE`],
+    zip: env[`${prefix}_ZIP`],
+    country: "US",
+  };
+}
 
 // Markup added on top of EasyPost's real-time USPS Priority Mail rate to
-// get the customer-facing express price. E.g. if Priority actually costs
+// get the customer-facing Priority Mail price. E.g. if Priority actually costs
 // $9.40, the customer sees $12.40. This scales with distance/weight instead
 // of being a fixed price regardless of the real cost.
 const EXPRESS_MARKUP = 3.0;
@@ -84,7 +109,7 @@ function buildParcelFromCart(cartItems) {
     if (!pkg) {
       throw new Error(`No package info found for product: ${key}`);
     }
-    const qty = item.qty || item.quantity || 1;
+    const qty = item.qty;
     totalWeight += pkg.weight * qty;
     maxLength = Math.max(maxLength, pkg.length);
     maxWidth = Math.max(maxWidth, pkg.width);
@@ -117,13 +142,15 @@ exports.handler = async function (event, context) {
     // Matches the same request shape checkout.js already sends to
     // create-payment-intent.js: { items, address, name }
     // items: [{ id, variant, qty }], address: { line1, line2, city, state, postal_code }
-    const { items, address, name } = JSON.parse(event.body);
+    const body = JSON.parse(event.body);
+    const { address, name } = body;
+    const items = cleanItems(body.items);
 
-    if (!items || !items.length || !address) {
+    if (!items || !address) {
       return {
         statusCode: 400,
         headers: CORS_HEADERS,
-        body: JSON.stringify({ error: "Missing items or address" }),
+        body: JSON.stringify({ error: "There is a problem with your cart or address. Please check both and try again." }),
       };
     }
 
@@ -140,7 +167,15 @@ exports.handler = async function (event, context) {
       verify: ["delivery"],
     };
 
+    const subtotal = calcSubtotal(items);
+    if (subtotal.error) {
+      return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: subtotal.error }) };
+    }
+    const freeShipping = subtotal.subtotalCents >= FREE_SHIPPING_MIN * 100;
+
     const parcel = buildParcelFromCart(items);
+    const fromAddress = addressFromEnv("SHIP_FROM");
+    const returnAddress = addressFromEnv("RETURN");
 
     const response = await fetch("https://api.easypost.com/v2/shipments", {
       method: "POST",
@@ -151,8 +186,8 @@ exports.handler = async function (event, context) {
       },
       body: JSON.stringify({
         shipment: {
-          from_address: { id: FROM_ADDRESS_ID },
-          return_address: { id: RETURN_ADDRESS_ID },
+          from_address: fromAddress,
+          return_address: returnAddress,
           to_address: toAddress,
           parcel: parcel,
         },
@@ -189,21 +224,7 @@ exports.handler = async function (event, context) {
       };
     }
 
-    // Standard option: real-time USPS Ground Advantage cost, passed through
-    // to the customer as-is (or with your own markup if you choose to add one).
-    const groundRate = data.rates.find(
-      (r) => r.carrier === "USPS" && r.service === "GroundAdvantage"
-    );
-
-    if (!groundRate) {
-      return {
-        statusCode: 404,
-        headers: CORS_HEADERS,
-        body: JSON.stringify({ error: "No matching rate found", rates: data.rates }),
-      };
-    }
-
-    // Express option: USPS Priority Mail (1-3 business days, NOT overnight),
+    // Priority Mail option (NOT overnight, and not Priority Mail Express),
     // priced as the real EasyPost Priority rate plus your flat markup.
     const priorityRate = data.rates.find(
       (r) => r.carrier === "USPS" && r.service === "Priority"
@@ -213,11 +234,15 @@ exports.handler = async function (event, context) {
       return {
         statusCode: 404,
         headers: CORS_HEADERS,
-        body: JSON.stringify({ error: "No express rate available for this address", rates: data.rates }),
+        body: JSON.stringify({ error: "Priority Mail isn't available for this address", rates: data.rates }),
       };
     }
 
     const expressPrice = Math.round((parseFloat(priorityRate.rate) + EXPRESS_MARKUP) * 100) / 100;
+
+    // Each option gets a signed quote so create-payment-intent can tell the
+    // price wasn't changed in the browser.
+    const withQuote = (option) => ({ ...option, quote: makeQuote(items, address, option) });
 
     return {
       statusCode: 200,
@@ -225,21 +250,18 @@ exports.handler = async function (event, context) {
       body: JSON.stringify({
         shipmentId: data.id, // needed later if you want to buy a label
         options: {
-          standard: {
+          standard: withQuote({
             label: "Standard Shipping",
-            service: groundRate.service,
-            price: parseFloat(groundRate.rate), // real-time actual cost
-            currency: groundRate.currency,
-          },
-          express: {
-            label: "Express Shipping",
+            service: "GroundAdvantage",
+            price: freeShipping ? 0 : STANDARD_PRICE,
+            currency: "USD",
+          }),
+          express: withQuote({
+            label: "Priority Mail",
             service: priorityRate.service,
             price: expressPrice, // real Priority rate + markup
             currency: "USD",
-            // actualCost is for your own reference/margin tracking only —
-            // don't display this to the customer.
-            actualCost: parseFloat(priorityRate.rate),
-          },
+          }),
         },
       }),
     };
@@ -248,7 +270,7 @@ exports.handler = async function (event, context) {
     return {
       statusCode: 500,
       headers: CORS_HEADERS,
-      body: JSON.stringify({ error: err.message }),
+      body: JSON.stringify({ error: "We couldn't calculate shipping right now. Please try again or contact us." }),
     };
   }
 };
